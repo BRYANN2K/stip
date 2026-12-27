@@ -5726,13 +5726,23 @@ def allowed_method(s: Stip) -> str | None:
     return next((method for method, key in zip(MERGE_METHODS, keys) if allowed.get(key)), None)
 
 
-def pr_is_draft(s: Stip, pr: str) -> bool:
-    """True unless GitHub says the PR is already ready for review (a retried accept)."""
-    p = run(["gh", "pr", "view", pr, "--json", "isDraft"], s.root)
+def pr_facts(s: Stip, pr: str) -> dict:
+    """What GitHub says of a pull request before `accept` changes anything: its state (OPEN, CLOSED or MERGED),
+    whether it is a draft, its base branch and its head commit. Raises when GitHub does not say."""
+    p = run(["gh", "pr", "view", pr, "--json", "state,isDraft,baseRefName,headRefOid"], s.root, timeout=GH_TIMEOUT)
+    if p.code != 0:
+        raise StipError(f"Nothing was changed: gh pr view {pr} failed:\n{p.err.strip()}")
     try:
-        return p.code != 0 or bool(json.loads(p.out).get("isDraft", True))
-    except ValueError:
-        return True
+        data = json.loads(p.out)
+        facts = {"state": str(data.get("state") or "OPEN").upper(),  # not said: `gh pr merge` has the last word
+                 "draft": bool(data.get("isDraft", True)),
+                 "base": str(data.get("baseRefName") or ""), "head": str(data.get("headRefOid") or "")}
+    except (ValueError, AttributeError) as e:
+        raise StipError(f"Nothing was changed: gh pr view {pr} gave unreadable output: {e}") from e
+    if facts["state"] not in ("OPEN", "CLOSED", "MERGED") or facts["state"] == "MERGED" and not (
+            facts["base"] and re.fullmatch(r"[0-9a-f]{40,64}", facts["head"])):
+        raise StipError(f"Nothing was changed: gh pr view {pr} gave unreadable output: {p.out.strip()}")
+    return facts
 
 
 def merge_message(s: Stip, sid: str, st: dict) -> tuple[str, str]:
@@ -5755,6 +5765,20 @@ def unpushed(s: Stip, st: dict) -> int:
     tip = ref_tip(s, f"refs/heads/{st['branch']}")
     pushed = (remote_tip(s, st["branch"]) or ref_tip(s, f"refs/remotes/origin/{st['branch']}")) if tip and has_origin(s) else ""
     return int(git(s.root, "rev-list", "--count", tip, f"^{pushed}")) if pushed else 0
+
+
+def not_in_merged(s: Stip, sid: str, st: dict, head: str) -> int:
+    """How many commits of bot/<id> its merged pull request did not have. Its head commit says so, not the
+    remote branch, which is often deleted by then. Raises when that commit cannot be read here."""
+    tip = ref_tip(s, f"refs/heads/{st['branch']}")
+    if not tip:
+        return 0
+    if not ref_tip(s, head):  # pushed from another machine
+        p = run(["git", "fetch", "-q", "--no-tags", "origin", head], s.root, timeout=GH_TIMEOUT)
+        if p.code != 0 or not ref_tip(s, head):
+            raise StipError(f"{sid} stays as it is: its pull request was merged at {head}, and that commit cannot be fetched "
+                            f"to check that {st['branch']} has nothing more:\n{p.err.strip()}")
+    return int(git(s.root, "rev-list", "--count", tip, f"^{head}"))
 
 
 def remove_worktree(s: Stip, sid: str, st: dict) -> None:
@@ -5825,31 +5849,47 @@ def cmd_accept(s: Stip, a) -> None:
         if isinstance(q, dict) and q.get("state") in ("unavailable", "error"):
             print(f"Warning: QA {q.get('recipe')} gave no verdict on {a.id} ({q['state']}: "
                   f"{' '.join(str(q.get('reason') or 'no reason kept').split())}).", file=sys.stderr)
-    pr = st.get("pr", "")
+    pr, already = st.get("pr", ""), False
     title, why = merge_message(s, a.id, st)
     if pr.startswith("http"):
-        ahead = unpushed(s, st)
+        facts = pr_facts(s, pr)
+        already = facts["state"] == "MERGED"
+        if facts["state"] == "CLOSED":
+            raise StipError(f"{a.id} is not merged: its pull request {pr} is closed, and was not merged.\n"
+                            f"Open it again, then accept: gh pr reopen {pr}")
+        if already and facts["base"] != target:
+            raise StipError(f"{a.id} stays as it is: its pull request {pr} was merged into {facts['base']}, not into {target}.")
+        ahead = not_in_merged(s, a.id, st, facts["head"]) if already else unpushed(s, st)
         if ahead:
             here = Path(st["worktree"]).is_dir() and not other_branch(st)
+            drop = f"git -C {st['worktree']} reset --hard" if here else f"git branch -f {st['branch']}"
+            if already:
+                raise StipError(
+                    f"{a.id} stays as it is: {st['branch']} has {ahead} commit(s) that its merged pull request did not have, "
+                    "and they would be lost.\n"
+                    f"Keep them on another branch: git branch {a.id}-more {st['branch']}\n"
+                    f"Then take them off this one: {drop} {facts['head']}")
             raise StipError(
                 f"{a.id} is not merged: {st['branch']} has {ahead} commit(s) that its pull request does not have, "
                 "and the merge would lose them.\n"
-                f"Put them in the pull request: git push origin {st['branch']}\nOr drop them: "
-                + (f"git -C {st['worktree']} reset --hard" if here else f"git branch -f {st['branch']}") + f" origin/{st['branch']}")
-        # the branch must not be checked out in a worktree when gh deletes it
-        remove_worktree(s, a.id, st)
-        method, n = merge_method(s), pr_number(pr)
-        # a rebase keeps the branch's own commits: there is no merge message to write
-        subject = ["--subject", f"{title} (#{n})" if n else title, "--body", why] if method != "rebase" else []
-        steps = ([["gh", "pr", "edit", pr, "--base", target]] if stacked else []) + (
-            [["gh", "pr", "ready", pr]] if pr_is_draft(s, pr) else []) + [
-            # GitHub closes an open PR whose base branch is deleted: move the PRs stacked on this one first
-            ["gh", "pr", "edit", url, "--base", target] for url in prs_based_on(s, st["branch"])] + [
-            ["gh", "pr", "merge", pr, f"--{method}", "--delete-branch", *subject]]
+                f"Put them in the pull request: git push origin {st['branch']}\nOr drop them: {drop} origin/{st['branch']}")
+        # GitHub closes an open PR whose base branch is deleted: move the PRs stacked on this one first
+        steps = [["gh", "pr", "edit", url, "--base", target] for url in prs_based_on(s, st["branch"])]
+        if not already:
+            method, n = merge_method(s), pr_number(pr)
+            # a rebase keeps the branch's own commits: there is no merge message to write
+            subject = ["--subject", f"{title} (#{n})" if n else title, "--body", why] if method != "rebase" else []
+            steps = ([["gh", "pr", "edit", pr, "--base", target]] if stacked else []) + (
+                [["gh", "pr", "ready", pr]] if facts["draft"] else []) + steps + [
+                ["gh", "pr", "merge", pr, f"--{method}", "--delete-branch", *subject]]
+            # the branch must not be checked out in a worktree when gh deletes it
+            remove_worktree(s, a.id, st)
         for args in steps:
             p = run(args, s.root)
             if p.code != 0:
                 raise StipError(f"{' '.join(args)} failed:\n{p.err.strip()}")
+        if already:  # put away last: a refused step leaves everything in place
+            remove_worktree(s, a.id, st)
         if git(s.root, "rev-parse", "--abbrev-ref", "HEAD") == target:
             git(s.root, "pull", "-q", "--ff-only", check=False)
         else:
@@ -5875,7 +5915,7 @@ def cmd_accept(s: Stip, a) -> None:
     elif reason:  # no scenario to tick
         s.save(a.id, st, f"{UNTRIED}{reason}")
     s.save(a.id, st, "merged by the human")
-    print(f"{a.id} merged into {target}.")
+    print(f"{a.id} was already merged into {target}." if already else f"{a.id} merged into {target}.")
 
 
 def monitor():
