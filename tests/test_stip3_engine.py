@@ -359,20 +359,25 @@ class EngineTest(unittest.TestCase):
         self.assertEqual([c for c in calls if c[:2] == ["pr", "ready"]], [], "a PR already ready was marked again")
         self.assertEqual(lab.state("alpha")["status"], "merged")
 
-    def fake_gh(self, prs_on=None) -> tuple[dict, Path]:
-        """A gh that logs its calls and answers like GitHub. prs_on maps a base branch to its open PR URLs."""
+    def fake_gh(self, prs_on=None, views=None) -> tuple[dict, Path]:
+        """A gh that logs its calls and answers like GitHub. prs_on maps a base branch to its open PR URLs,
+        views a PR URL to what `pr view` says of it: fields, a raw text, or None when GitHub cannot be reached."""
         bin_dir, log = self.tmp / "bin", self.tmp / "gh.jsonl"
-        bin_dir.mkdir()
+        bin_dir.mkdir(exist_ok=True)
         gh = bin_dir / "gh"
         gh.write_text(
             "#!/usr/bin/env python3\nimport json, os, sys\n"
             "a = sys.argv[1:]\n"
             "open(os.environ['GH_LOG'], 'a').write(json.dumps(a) + '\\n')\n"
             f"prs_on = {json.dumps(prs_on or {})}\n"
+            f"views = json.loads({json.dumps(views or {})!r})\n"
             "if a[:2] == ['repo', 'view']:\n"
             "    print(json.dumps({'name': 'lab', 'mergeCommitAllowed': True}))\n"
             "if a[:2] == ['pr', 'view']:\n"
-            "    print(json.dumps({'isDraft': True}))\n"
+            "    view = views.get(a[2], {})\n"
+            "    if view is None:\n"
+            "        sys.exit('error connecting to api.github.com')\n"
+            "    print(view if isinstance(view, str) else json.dumps({'isDraft': True, **view}))\n"
             "if a[:2] == ['pr', 'list']:\n"
             "    print(json.dumps([{'url': u} for u in prs_on.get(a[a.index('--base') + 1], [])]))\n"
             "if a[:2] == ['pr', 'create']:\n"
@@ -397,6 +402,134 @@ class EngineTest(unittest.TestCase):
         merge = next(i for i, c in enumerate(calls) if c[:2] == ["pr", "merge"])
         self.assertLess(calls.index(moved), merge)
         self.assertEqual(lab.state("alpha")["status"], "merged")
+
+    BETA_PR = "https://github.com/o/lab/pull/2"
+
+    def stacked_pr(self) -> Lab:
+        """beta was built on alpha, which is merged. beta has a pull request, and origin is a real bare repository."""
+        lab = self.lab()
+        lab.spec("alpha")
+        lab.spec("beta", depends_on=["alpha"])
+        lab.stip("run")
+        lab.stip("accept", "alpha")
+        st = lab.state("beta")
+        self.assertEqual((st["status"], st["base"]), ("pr", "bot/alpha"))
+        st["pr"] = self.BETA_PR
+        (lab.root / ".stip/state/beta.json").write_text(json.dumps(st))
+        origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        lab.git("remote", "add", "origin", str(origin))
+        lab.git("push", "-q", "-u", "origin", "dev")
+        lab.git("push", "-q", "origin", "bot/beta")
+        return lab
+
+    def merge_on_github(self, lab: Lab, push_first: bool = False) -> str:
+        """Squash beta into dev on origin, from another clone, and delete its branch there, as GitHub does.
+        push_first: that clone adds a commit to the pull request before. Returns the pull request's head."""
+        other = self.tmp / "other"
+        def git(*args: str) -> str:
+            return subprocess.run(["git", *args], cwd=other, env=lab.env, check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "clone", "-q", "-b", "bot/beta", str(self.tmp / "origin.git"), str(other)], check=True)
+        git("config", "commit.gpgsign", "false")
+        if push_first:
+            git("commit", "-q", "--allow-empty", "-m", "from another machine")
+        head = git("rev-parse", "HEAD")
+        git("push", "-q", "origin", "HEAD:refs/pull/2/head")  # GitHub keeps this ref
+        git("switch", "-q", "dev")
+        git("merge", "-q", "--squash", "origin/bot/beta")
+        git("commit", "-q", "-m", "feat(beta): merged on GitHub (#2)")
+        git("push", "-q", "origin", "dev", ":bot/beta")
+        lab.git("fetch", "-q", "--prune", "origin")
+        return head
+
+    def accept_beta(self, lab: Lab, view, *args: str, prs_on=None) -> tuple[subprocess.CompletedProcess, list]:
+        """Accept beta while GitHub says `view` of its pull request. Returns the calls that change something there."""
+        env, log = self.fake_gh(prs_on, {self.BETA_PR: view})
+        log.write_text("")
+        p = lab.stip("accept", "beta", *args, check=False, env={**lab.env, **env})
+        calls = [json.loads(x) for x in log.read_text().splitlines()]
+        return p, [c for c in calls if c[1] not in ("view", "list")]
+
+    def in_place(self, lab: Lab) -> tuple:
+        state = lab.root / ".stip/state/beta.json"
+        return (state.read_text(), Path(json.loads(state.read_text())["worktree"]).is_dir(),
+                lab.git("rev-parse", "bot/beta"), lab.git("rev-parse", "dev"))
+
+    def assert_refused(self, lab: Lab, view, *words: str) -> None:
+        before = self.in_place(lab)
+        self.assertTrue(before[1])
+        p, changes = self.accept_beta(lab, view, prs_on={"bot/beta": ["https://github.com/o/lab/pull/3"]})
+        self.assertEqual((p.returncode, changes), (1, []), p.stdout + p.stderr)
+        for word in words:
+            self.assertIn(word, p.stderr)
+        self.assertEqual(self.in_place(lab), before, "a refusal changed something")
+
+    def test_accept_notes_a_stacked_pr_already_merged_on_github(self):
+        lab = self.stacked_pr()
+        wt = Path(lab.state("beta")["worktree"])
+        head = self.merge_on_github(lab)
+        p, changes = self.accept_beta(lab, {"state": "MERGED", "baseRefName": "dev", "headRefOid": head},
+                                      "--reason", "merged from the phone")
+        self.assertEqual((p.returncode, changes), (0, []), p.stderr)
+        self.assertIn("beta was already merged into dev.", p.stdout)
+        st = lab.state("beta")
+        self.assertEqual((st["status"], st["base"]), ("merged", "dev"))
+        self.assertIn("merged from the phone", " ".join(h["event"] for h in st["history"]))
+        self.assertEqual((wt.exists(), lab.git("branch", "--list", "bot/beta")), (False, ""))
+        self.assertEqual(lab.git("log", "-1", "--format=%s", "dev"), "feat(beta): merged on GitHub (#2)")
+
+    def test_accept_refuses_a_pr_merged_into_another_branch_than_the_base(self):
+        lab = self.stacked_pr()
+        head = lab.git("rev-parse", "bot/beta")
+        self.assert_refused(lab, {"state": "MERGED", "baseRefName": "bot/alpha", "headRefOid": head},
+                            "was merged into bot/alpha, not into dev")
+
+    def test_accept_refuses_a_merged_pr_that_went_without_a_local_commit(self):
+        lab = self.stacked_pr()
+        head = self.merge_on_github(lab)
+        lab.git("-C", lab.state("beta")["worktree"], "commit", "-q", "--allow-empty", "-m", "not pushed")
+        merged = {"state": "MERGED", "baseRefName": "dev", "headRefOid": head}
+        self.assert_refused(lab, merged, "bot/beta has 1 commit(s) that its merged pull request did not have", head)
+        self.assert_refused(lab, {**merged, "headRefOid": "1" * 40}, "cannot be fetched")
+
+    def test_accept_fetches_the_head_of_a_merged_pr_pushed_from_another_machine(self):
+        lab = self.stacked_pr()
+        head = self.merge_on_github(lab, push_first=True)
+        self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", head], cwd=lab.root, capture_output=True).returncode, 0)
+        p, changes = self.accept_beta(lab, {"state": "MERGED", "baseRefName": "dev", "headRefOid": head})
+        self.assertEqual((p.returncode, changes, lab.state("beta")["status"]), (0, [], "merged"), p.stderr)
+
+    def test_accept_refuses_a_pr_closed_without_a_merge(self):
+        lab = self.stacked_pr()
+        self.assert_refused(lab, {"state": "CLOSED", "baseRefName": "dev", "headRefOid": lab.git("rev-parse", "bot/beta")},
+                            "is closed, and was not merged")
+
+    def test_accept_changes_nothing_when_github_does_not_answer(self):
+        lab = self.stacked_pr()
+        self.assert_refused(lab, None, "error connecting to api.github.com")
+        for unreadable in ("not json", "[]", '{"state": "MERGED"}'):
+            self.assert_refused(lab, unreadable, "unreadable output")
+
+    def test_accept_moves_the_prs_stacked_on_a_pr_already_merged(self):
+        lab = self.stacked_pr()
+        head = self.merge_on_github(lab)
+        above = "https://github.com/o/lab/pull/3"
+        p, changes = self.accept_beta(lab, {"state": "MERGED", "baseRefName": "dev", "headRefOid": head},
+                                      prs_on={"bot/beta": [above]})
+        self.assertEqual((p.returncode, changes), (0, [["pr", "edit", above, "--base", "dev"]]), p.stderr)
+        self.assertEqual(lab.state("beta")["status"], "merged")
+
+    def test_accept_merges_a_stacked_pr_that_is_still_open_step_by_step(self):
+        lab = self.stacked_pr()
+        above = "https://github.com/o/lab/pull/3"
+        p, changes = self.accept_beta(lab, {"state": "OPEN", "baseRefName": "bot/alpha", "headRefOid": lab.git("rev-parse", "bot/beta")},
+                                      prs_on={"bot/beta": [above]})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(changes[:3], [["pr", "edit", self.BETA_PR, "--base", "dev"], ["pr", "ready", self.BETA_PR],
+                                       ["pr", "edit", above, "--base", "dev"]])
+        self.assertEqual([c[:5] for c in changes[3:]], [["pr", "merge", self.BETA_PR, "--merge", "--delete-branch"]])
+        self.assertIn("beta merged into dev.", p.stdout)
+        self.assertEqual(lab.state("beta")["status"], "merged")
 
     def test_a_stacked_spec_whose_base_was_merged_opens_its_pr_on_the_base(self):
         lab = self.lab(ci_poll_s=0.1, ci_wait_s=0.3)

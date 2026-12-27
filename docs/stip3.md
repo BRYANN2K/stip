@@ -263,7 +263,7 @@ A section the contract does not have is left out. A spec that is not proven keep
 
   `check` is `null` when the project has no repository check. `docs` lists the spec's docs and whether each one changed; for evidence recorded before this list existed, it holds only the docs that were missing.
 
-**The merge subject** is conventional too, so the history of the base reads like the PRs. On GitHub with the `merge` or `squash` method, `accept` calls `gh pr merge` with `--subject "<PR title> (#<n>)"` and `--body` the contract's Why. With `rebase` it passes neither: the branch's own commits land as they are. For a local PR, the merge commit's subject is the PR title and its body is the contract's Why.
+**The merge subject** is conventional too, so the history of the base reads like the PRs. On GitHub with the `merge` or `squash` method, `accept` calls `gh pr merge`, unless the PR is already merged, with `--subject "<PR title> (#<n>)"` and `--body` the contract's Why. With `rebase` it passes neither: the branch's own commits land as they are. For a local PR, the merge commit's subject is the PR title and its body is the contract's Why.
 
 PRs written by hand get the same sections from `.github/pull_request_template.md`. The promotion PR of `promote` keeps its own title and body (see [Promotion](#promotion)).
 
@@ -563,7 +563,7 @@ A spec is built in `.stip/worktrees/<id>/`, on the branch `bot/<id>`. You can wo
 
 **Commit on `bot/<id>` what you want in the PR.** The engine runs its checks on your commit as on a builder's. A commit made while a run checks the spec, reviews it or plays its QA is checked before the PR opens, and a red result makes that PR `NOT PROVEN`. The [check of the criteria](#checking-the-criteria) is the exception: commit nothing during it. What nobody committed is not part of the PR, with one exception: a build attempt starts from what it finds in the worktree, and commits it.
 
-**Once the PR is open, push what you commit:** `git push origin bot/<id>`. The engine never pushes your commit alone: it only goes with a CI fix that starts from it. `accept` loses none of them: while `bot/<id>` has commits its pull request does not have, it exits 1, merges nothing, and gives the command that puts them in the pull request and the one that drops them.
+**Once the PR is open, push what you commit:** `git push origin bot/<id>`. The engine never pushes your commit alone: it only goes with a CI fix that starts from it. `accept` loses none of them: while `bot/<id>` has commits its pull request does not have, it exits 1, merges nothing, and gives the command that puts them in the pull request (or on another branch, when it is already merged) and the one that drops them.
 
 **With another branch checked out there, the spec waits.** The same goes for a rebase under way. `status`, `run --dry-run` and the monitor say `someone works in its worktree: <branch> is checked out there (<path>)`. Switch back to `bot/<id>`, and the next run goes on. Your branch is left alone:
 
