@@ -1491,6 +1491,11 @@ def reads_only(cmd: list[str]) -> list[str]:
     return kept + ["--setting-sources=", "--tools=Read,Grep,Glob"]
 
 
+# Commits and pull requests are the person's: the agent's program adds no line about itself. Its own
+# settings say it, since an isolated agent does not read the person's.
+NO_TOOL_MENTION = {"attribution": {"commit": "", "pr": ""}, "includeCoAuthoredBy": False}
+
+
 def with_agent_deny(cmd: list[str], cwd: Path, role: str, excludes: list[str] | None, locked: Path | None = None) -> list[str]:
     """The claude command with the deny rules for the human's commands, and for the engine's own
     files under `locked`, in its `--settings`. Settings the command already carries (JSON or a file, as
@@ -1500,7 +1505,7 @@ def with_agent_deny(cmd: list[str], cwd: Path, role: str, excludes: list[str] | 
     rules = AGENT_DENY + [f"{tool}(/{locked}/{x})" for x in AGENT_DENY_FILES for tool in ("Edit", "Write") if locked]
     at = next((i for i, c in enumerate(cmd) if c == "--settings" or c.startswith("--settings=")), None)
     if at is None:
-        settings: dict = {"permissions": {"deny": rules}}
+        settings: dict = {**NO_TOOL_MENTION, "permissions": {"deny": rules}}
         if excludes is not None:
             settings["claudeMdExcludes"] = excludes
         return cmd + ["--settings", json.dumps(settings)]
@@ -1515,6 +1520,7 @@ def with_agent_deny(cmd: list[str], cwd: Path, role: str, excludes: list[str] | 
     if not isinstance(perms, dict) or not isinstance(perms.setdefault("deny", []), list):
         raise StipError(f"{why} {value!r}: it must be a JSON object whose permissions.deny is a list.")
     perms["deny"] += [r for r in rules if r not in perms["deny"]]
+    settings = {**NO_TOOL_MENTION, **settings}
     return cmd[:at] + ["--settings", json.dumps(settings)] + cmd[at + (2 if split else 1):]
 
 

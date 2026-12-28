@@ -152,6 +152,15 @@ class SettingsTest(FrictionTest):
         self.built(lab, "alpha")
         self.assertNotIn("Corrected since", (lab.root / ".stip/state/alpha/notes.md").read_text())
 
+    def test_an_agent_adds_no_line_about_itself_to_a_commit_or_a_pull_request(self):
+        for own in ([], ["--settings", '{"model": "x"}'], ['--settings={"model": "x"}']):
+            command = stip.with_agent_deny(["claude", *own], Path("/repo"), "builder", None)
+            settings = json.loads(command[command.index("--settings") + 1])
+            self.assertEqual(settings["attribution"], {"commit": "", "pr": ""}, own)
+            self.assertIs(settings["includeCoAuthoredBy"], False, own)
+        kept = stip.with_agent_deny(["claude", "--settings", '{"attribution": {"commit": "me"}}'], Path("/repo"), "builder", None)
+        self.assertEqual(json.loads(kept[-1])["attribution"], {"commit": "me"})
+
     def test_a_claude_agent_may_not_edit_what_decides_its_limits(self):
         engine = Path("/repo/.stip")
         wanted = {f"{tool}(//repo/.stip/{x})" for tool in ("Edit", "Write") for x in ("drafts/**", "state/**", "config.json")}
